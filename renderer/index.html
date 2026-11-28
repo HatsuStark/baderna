@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: https://image.tmdb.org https://i.ytimg.com https://pbs.twimg.com; frame-src https://www.youtube-nocookie.com https://platform.twitter.com; connect-src https://*.peerjs.com wss://*.peerjs.com">
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: https://image.tmdb.org https://i.ytimg.com https://pbs.twimg.com; frame-src https://www.youtube-nocookie.com https://platform.twitter.com; connect-src https://*.peerjs.com wss://*.peerjs.com wss://*.workers.dev ws://localhost:8787">
   <title>Baderna</title>
   <link rel="stylesheet" href="fonts/fonts.css">
   <link rel="stylesheet" href="style.css">
@@ -426,6 +426,7 @@
   <script src="themes.js"></script>
   <script src="app.js"></script>
   <script src="roles.js"></script>
+  <script src="room.js"></script>
   <script src="links.js"></script>
   <script src="relay.js"></script>
   <script src="sfu.js"></script>

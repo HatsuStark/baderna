@@ -388,6 +388,28 @@ async function turnServers() {
   return [];
 }
 
+// ---------- Servidor da sala (server/, Cloudflare Worker) ----------
+// Com endereço, a combinação das conexões e a lista da sala passam por lá
+// (renderer/room.js); sem, o app usa o servidor grátis do PeerJS e o host
+// segura a sala, como antes. Ordem: --signal=URL (teste), "signal" no
+// turn.json, DEFAULT_SIGNAL. ws:// só pra localhost (wrangler dev).
+const DEFAULT_SIGNAL = '';
+
+function signalServer() {
+  const raw = process.argv.find((a) => a.startsWith('--signal='))?.slice(9) || readTurnConfig()?.signal || DEFAULT_SIGNAL;
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const u = new URL(raw);
+    const local = u.hostname === 'localhost';
+    if (u.protocol !== 'wss:' && !(u.protocol === 'ws:' && local)) return null;
+    return { host: u.hostname, port: Number(u.port) || (u.protocol === 'wss:' ? 443 : 80), secure: u.protocol === 'wss:' };
+  } catch {
+    return null;
+  }
+}
+
+ipcMain.handle('signal:server', () => signalServer());
+
 // ---------- SFU da Cloudflare (tela pra 3+ pessoas, renderer/sfu.js) ----------
 // O segredo do app de SFU fica aqui (turn.json → cloudflare.sfuAppId /
 // sfuAppSecret); o renderer só pede as operações, e só nestes caminhos.

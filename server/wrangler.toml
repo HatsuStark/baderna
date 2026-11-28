@@ -1,0 +1,12 @@
+name = "baderna-sala"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+# SQLite: é o tipo de Durable Object que o plano grátis aceita.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld('baderna', {
   openExternal: (url) => ipcRenderer.send('link:open', url),
   setHotkeys: (keys) => ipcRenderer.invoke('hotkeys:set', keys),
   iceServers: () => ipcRenderer.invoke('ice:servers'),
+  signalServer: () => ipcRenderer.invoke('signal:server'),
   log: (line) => ipcRenderer.send('log', line),
   onUpdateReady: (cb) => subscribe('update:ready', cb),
   updateStatus: () => ipcRenderer.invoke('update:status'),

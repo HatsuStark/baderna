@@ -7,6 +7,10 @@
 // depois conecta direto em cada um. Se ele sai, o membro mais antigo (menor
 // seq) assume o beacon.
 //
+// Com o servidor da sala configurado (room.js + server/), não tem beacon: o
+// PeerJS combina as conexões por lá e o servidor manda a lista e escolhe o
+// host. O caminho do beacon fica pra quando não há servidor.
+//
 // Mensagens no DataChannel: profile (nome/boneco/mudo), chat, theme, host, screen-stop, bye, movies (lista de filmes, em movies.js),
 // watching (quais transmissões cada um tem abertas: só essas recebem vídeo),
 // preview (foto da tela de quem transmite, a cada 4 s), caps (o que esta versão
@@ -116,6 +120,7 @@ const state = {
   theme: DEFAULT_THEME,
   mainPeer: null,
   beacon: null,
+  signal: null,       // servidor da sala { host, port, secure } (room.js); null = PeerJS grátis + beacon
   localStream: null,  // microfone cru (mutar desliga esta trilha)
   mic: null,          // { src, gate, dest }: microfone → portão → o que vai pros outros
   sendStream: null,   // saída do portão: é isto que vai nas chamadas
@@ -162,6 +167,10 @@ function openPeer(id) {
   return new Promise((resolve, reject) => {
     // STUN/TURN vêm do processo principal (turn.json); sem eles, o padrão do PeerJS.
     const options = state.iceServers ? { config: { iceServers: state.iceServers } } : {};
+    // Servidor da sala (room.js): mesmo protocolo, outro endereço. O ID sai
+    // daqui mesmo (não precisa pedir um pro servidor).
+    if (state.signal) Object.assign(options, signalOptions());
+    if (!id && state.signal) id = crypto.randomUUID();
     const peer = id ? new Peer(id, options) : new Peer(options);
     const onError = (err) => {
       destroyPeer(peer);
@@ -224,8 +233,9 @@ async function join() {
 
     setLobbyStatus('Conectando…');
     state.iceServers = await window.baderna?.iceServers?.().catch(() => null) ?? null;
+    state.signal = await window.baderna?.signalServer?.().catch(() => null) ?? null;
     const turns = (state.iceServers ?? []).filter((x) => [].concat(x.urls).some((u) => /^turns?:/.test(u))).length;
-    logEvent('entrar', { sala: room, nome: name, turn: turns ? 'sim' : 'não' });
+    logEvent('entrar', { sala: room, nome: name, turn: turns ? 'sim' : 'não', servidor: state.signal ? state.signal.host : 'peerjs' });
     state.name = name;
     state.room = room;
     sounds.ready = loadMySounds(room);
@@ -234,15 +244,12 @@ async function join() {
     await signMyId();
     wireMainPeer();
 
-    if (await tryClaimBeacon()) {
+    if (state.signal) {
+      wireRoomServer();
+      await joinViaServer(); // room.js
+    } else if (await tryClaimBeacon()) {
       state.seq = 0;
-      startRoles(room);
-      // Sala salva volta com o último tema usado nela. Em evento vale o tema
-      // dele, que também não fica grudado na sala depois.
-      const savedTheme = savedRoom(room)?.theme;
-      const eventTheme = EVENTS.some((e) => e.theme === savedTheme);
-      state.theme = ACTIVE_EVENT?.theme || eventTheme ? DEFAULT_THEME : savedTheme ?? DEFAULT_THEME;
-      assignCostume();
+      openRoomAsCreator();
       becomeHost();
     } else {
       await joinViaBeacon();
@@ -260,6 +267,17 @@ async function join() {
   } finally {
     $('join').disabled = false;
   }
+}
+
+// Sala vazia: quem chega abre (beacon ou servidor da sala).
+function openRoomAsCreator() {
+  startRoles(state.room);
+  // Sala salva volta com o último tema usado nela. Em evento vale o tema
+  // dele, que também não fica grudado na sala depois.
+  const savedTheme = savedRoom(state.room)?.theme;
+  const eventTheme = EVENTS.some((e) => e.theme === savedTheme);
+  state.theme = ACTIVE_EVENT?.theme || eventTheme ? DEFAULT_THEME : savedTheme ?? DEFAULT_THEME;
+  assignCostume();
 }
 
 function joinViaBeacon() {
@@ -325,6 +343,8 @@ async function leave() {
 }
 
 async function teardown() {
+  roomLeaving(); // room.js: servidor da sala já tira da lista
+  resetRoomServer();
   resetRadio(); // antes de marcar saída: ainda avisa que a rádio parou
   state.leaving = true;
   for (const w of watchedPaths) await pollPath(w);
@@ -491,6 +511,7 @@ function wireMainPeer() {
   // perdeu; disca de novo pra quem ainda não abriu.
   peer.on('open', () => {
     logEvent('servidor: reconectado');
+    roomReconnected(); // room.js
     clearTimeout(state.redialTimer);
     state.redialTimer = setTimeout(() => {
       for (const m of state.members.values()) {
@@ -517,6 +538,12 @@ function wireMainPeer() {
     logEvent('peer erro', err.type ?? '', err.message ?? '');
     console.warn('main', err);
   });
+}
+
+// Mensagens ROOM-* do servidor da sala chegam pelo mesmo WebSocket do PeerJS
+// (que ignora o que não conhece). O socket é o mesmo depois de reconectar.
+function wireRoomServer() {
+  state.mainPeer.socket.on('message', handleRoomServerMessage);
 }
 
 function connectTo(id, name, seq) {
@@ -829,8 +856,9 @@ function handleMessage(member, msg) {
       }
       break;
     case 'host':
-      // Só vale quem anuncia a si mesmo (quem assumiu o código da sala).
-      if (msg.hostId !== member.id) break;
+      // Só vale quem anuncia a si mesmo (quem assumiu o código da sala). Com
+      // servidor da sala, quem diz o host é ele.
+      if (msg.hostId !== member.id || state.signal) break;
       state.hostId = msg.hostId;
       renderAll();
       break;
@@ -934,7 +962,8 @@ function removeMember(id, reason) {
   updateLiveRail();
   renderSoundPanel();
   // Host inalcançável por mim não quer dizer que saiu: os outros ainda o veem.
-  if (id === state.hostId && reason !== 'unreachable') handleHostLeft();
+  // Com servidor da sala, ele escolhe o próximo (ROOM-HOST).
+  if (id === state.hostId && reason !== 'unreachable' && !state.signal) handleHostLeft();
   const lostSpecial = !!ACTIVE_EVENT?.handoff && m.avatar?.costume === ACTIVE_EVENT.special
     && reason !== 'gone' && reason !== 'unreachable';
   // Nunca chegou a conectar: fantasma some quieto; gente de verdade, um aviso.
@@ -3769,7 +3798,9 @@ function randomRoomCode() {
 function describeError(err) {
   if (err?.name === 'NotAllowedError') return 'Permissão de microfone negada.';
   if (err?.name === 'NotFoundError') return 'Nenhum microfone encontrado.';
-  if (err?.type === 'network' || err?.type === 'server-error') return 'Sem conexão com o servidor do PeerJS.';
+  if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
+    return state.signal ? 'Sem conexão com o servidor da sala.' : 'Sem conexão com o servidor do PeerJS.';
+  }
   return err?.message || String(err);
 }
 

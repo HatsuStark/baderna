@@ -3,3 +3,4 @@ dist/
 native/bin/
 tmdb-key.txt
 turn.json
+.wrangler/

@@ -269,6 +269,10 @@ function answerKnock(id, allow, by) {
   if (allow) {
     if (k.key) roles.kicked.delete(k.key);
     roles.kicked.delete(id);
+  }
+  if (k.conn.viaServer) {
+    answerKnockViaServer(id, allow); // room.js: quem manda a lista é o servidor
+  } else if (allow) {
     sendWelcome(k.conn);
   } else {
     if (k.conn.open) k.conn.send({ type: 'denied' });
