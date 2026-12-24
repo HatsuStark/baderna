@@ -141,8 +141,8 @@ const state = {
   audioCtx: null,
   meterCtx: null,     // só pros medidores; nunca troca de saída (ver addMeter)
   meters: new Map(),  // peerId -> { src, analyser, buf, lastLoud, level }
-  rafId: 0,
-  preview: null,      // teste de microfone no lobby: { stream, ctx, raf }
+  tickTimer: 0,
+  preview: null,      // teste de microfone no lobby: { stream, ctx, timer }
   previewToken: 0,
   screen: null,       // minha tela compartilhada: { stream, preset, mode, audio, codecs }
   screens: new Map(), // telas visíveis: peerId -> { stream, label, audible, video, card }
@@ -367,7 +367,7 @@ async function teardown() {
   destroyPeer(state.mainPeer);
   resetRoles();
   state.localStream?.getTracks().forEach((t) => t.stop());
-  cancelAnimationFrame(state.rafId);
+  clearInterval(state.tickTimer);
   clearInterval(state.statsTimer);
   for (const id of [...state.meters.keys()]) removeMeter(id);
   await state.audioCtx?.close().catch(() => {});
@@ -376,7 +376,7 @@ async function teardown() {
   Object.assign(state, {
     room: null, mainPeer: null, beacon: null, localStream: null, mic: null, sendStream: null, gateOpen: true, myId: null,
     seq: 0, nextSeq: 1, hostId: null, muted: false, deaf: false, mutedBeforeDeaf: false, leaving: false,
-    roster: new Map(), selfSeat: null, audioCtx: null, meterCtx: null, rafId: 0, lastChat: null, theme: DEFAULT_THEME,
+    roster: new Map(), selfSeat: null, audioCtx: null, meterCtx: null, tickTimer: 0, lastChat: null, theme: DEFAULT_THEME,
   });
   $('seats').replaceChildren();
   $('timeline').replaceChildren();
@@ -3031,7 +3031,7 @@ function addMeter(id, stream) {
   analyser.fftSize = 512;
   src.connect(analyser);
   state.meters.set(id, { src, analyser, buf: new Float32Array(analyser.fftSize), lastLoud: 0, level: 0 });
-  if (!state.rafId) tick();
+  if (!state.tickTimer) state.tickTimer = setInterval(tick, TICK_MS);
 }
 
 function removeMeter(id) {
@@ -3048,7 +3048,11 @@ const SWAY_DB_FLOOR = -45;  // abaixo disso: quase parado
 const SWAY_DB_CEIL = -12;   // grito: balanço máximo
 const SWAY_MAX = { x: 12, y: 8, r: 18 };
 const SWAY_EASE = 0.45; // por quadro de 60 Hz; corrigido pelo dt real
-// Medidores e balanço a ~30 quadros/s: monitor de 144 Hz não repinta 144×/s.
+// Medidores a ~30 leituras/s por timer, não requestAnimationFrame: um laço de
+// rAF faz o Chromium montar quadro a cada vsync (165 Hz) mesmo sem desenhar
+// nada. Minimizado o timer segue (o rAF parava) e o tempo de fala continua
+// contando. Boca, aura e balanço são desenhados no relógio de motion.js, no
+// mesmo quadro do fundo animado (cada quadro repinta o SVG dos bonecos).
 const TICK_MS = 1000 / 30;
 const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -3096,9 +3100,7 @@ function swayHead(seat, meter, speaking, now, dt) {
 }
 
 function tick() {
-  state.rafId = requestAnimationFrame(tick);
   const now = performance.now();
-  if (now - (state.lastTick || 0) < TICK_MS - 2) return;
   const dt = Math.min(200, now - (state.lastTick || now));
   state.lastTick = now;
   let othersSpeaking = false;
@@ -3111,15 +3113,10 @@ function tick() {
     // Segura a boca aberta um pouco pra não piscar entre sílabas.
     // Eu: com o portão fechado nada sai, então o boneco também não fala.
     const speaking = now - meter.lastLoud < SPEAKING_HOLD_MS && (id !== state.myId || state.gateOpen);
-    const seat = id === state.myId ? state.selfSeat : state.members.get(id)?.seat;
+    meter.speaking = speaking;
     if (speaking && state.mainPeer) statOf(id === state.myId ? state.name : state.members.get(id)?.name ?? '…').talk += dt;
     if (speaking) meter.lastSpoke = now;
     if (speaking && id !== state.myId) othersSpeaking = true;
-    if (state.windowHidden) continue; // minimizado/na bandeja: só conta, não desenha
-    seat?.classList.toggle('speaking', speaking);
-    seat?.classList.toggle('recent', now - (meter.lastSpoke ?? -Infinity) < RECENT_TALK_MS);
-    seat?.classList.toggle('loud', now - meter.lastLoud < MOUTH_HOLD_MS);
-    if (seat) swayHead(seat, meter, speaking, now, dt);
   }
   radioDuckTick(othersSpeaking, dt);
   if ($('settings-dialog').open) {
@@ -3127,6 +3124,21 @@ function tick() {
     if (mine) showMicLevel(mine.level);
   }
 }
+
+// Chamado pelo relógio de motion.js (que não roda minimizado/na bandeja).
+function drawMeters(now) {
+  const dt = Math.min(200, now - (state.lastDraw || now));
+  state.lastDraw = now;
+  for (const [id, meter] of state.meters) {
+    const seat = id === state.myId ? state.selfSeat : state.members.get(id)?.seat;
+    if (!seat) continue;
+    seat.classList.toggle('speaking', !!meter.speaking);
+    seat.classList.toggle('recent', now - (meter.lastSpoke ?? -Infinity) < RECENT_TALK_MS);
+    seat.classList.toggle('loud', now - meter.lastLoud < MOUTH_HOLD_MS);
+    swayHead(seat, meter, !!meter.speaking, now, dt);
+  }
+}
+onMotionFrame(drawMeters);
 
 // ---------- Dispositivos e teste de microfone (lobby) ----------
 
@@ -3165,18 +3177,16 @@ async function startPreview() {
   analyser.fftSize = 512;
   ctx.createMediaStreamSource(stream).connect(analyser);
   const buf = new Float32Array(analyser.fftSize);
-  state.preview = { stream, ctx, raf: 0 };
+  state.preview = { stream, ctx, timer: 0 };
 
-  const loop = () => {
-    state.preview.raf = requestAnimationFrame(loop);
+  state.preview.timer = setInterval(() => {
     // A barra só aparece nas configurações; fechadas, nada a medir.
     if (!$('settings-dialog').open) return;
     analyser.getFloatTimeDomainData(buf);
     let sum = 0;
     for (const v of buf) sum += v * v;
     showMicLevel(Math.sqrt(sum / buf.length));
-  };
-  loop();
+  }, TICK_MS);
 }
 
 function stopPreview() {
@@ -3189,7 +3199,7 @@ function takePreviewStream() {
   const p = state.preview;
   if (!p) return null;
   state.preview = null;
-  cancelAnimationFrame(p.raf);
+  clearInterval(p.timer);
   p.ctx.close().catch(() => {});
   $('mic-level').style.width = '0';
   return p.stream;
