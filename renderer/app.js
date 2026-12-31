@@ -1471,7 +1471,10 @@ async function retuneScreen() {
   const viewers = Math.max(1, [...state.members.values()].filter((m) => m.screenOut && wantsMyScreen(m)).length);
   const budget = uploadBudgetBps();
 
-  const updates = [];
+  // Cópia única (fanout.js): a conexão local primeiro, que define o teto das
+  // cópias do grupo.
+  const updates = fanoutRetune(screen, viewers, budget);
+  const groupMax = screen.fanout ? fanoutMaxBitrate(screen.fanout) : 0;
   for (const m of members) {
     const on = wantsMyScreen(m);
     for (const sender of m.screenOut.peerConnection.getSenders()) {
@@ -1481,6 +1484,12 @@ async function retuneScreen() {
         params.encodings[0].active = on;
         if (kind === 'audio') {
           params.encodings[0].maxBitrate = SCREEN_AUDIO_BITRATE;
+          return;
+        }
+        if (m.fanout && m.fanoutSender === sender) {
+          params.encodings[0].scaleResolutionDownBy = 1;
+          delete params.encodings[0].maxFramerate;
+          params.encodings[0].maxBitrate = groupMax;
           return;
         }
         const codec = params.codecs?.[0]?.mimeType.split('/')[1]?.toUpperCase() ?? 'VP8';
@@ -1537,9 +1546,10 @@ function updateShareLabel() {
     const enc = sender.getParameters().encodings?.[0];
     if (enc?.active === false) continue;
     total += enc?.maxBitrate ?? 0;
-    best = Math.min(best, adaptOf(sender).level);
+    best = Math.min(best, adaptOf(m.fanout ? m.fanout.sender : sender).level);
   }
-  const viaSfu = state.screen.sfu?.ready && !state.screen.sfu.ending ? ' · servidor' : '';
+  const viaSfu = state.screen.sfu?.ready && !state.screen.sfu.ending ? ' · servidor'
+    : state.screen.fanout ? ' · cópia única' : '';
   setScreenLabel(state.myId, (Number.isFinite(best)
     ? `${ladderStep(best).label}, ${mbps(total)} Mbps`
     : ladderStep(0).label) + viaSfu);
@@ -1665,10 +1675,16 @@ async function checkPcLoad(screen) {
   let copies = 0;
   let cpuLimited = 0;
   let encodeMs = 0;
+  // Codificadores de verdade: cópias próprias e o da cópia única (o das
+  // pessoas do grupo só comprime um quadro minúsculo).
+  const encoders = [];
   for (const m of state.members.values()) {
     const pc = m.screenOut?.peerConnection;
-    if (pc?.connectionState !== 'connected') continue;
-    const sender = pc.getSenders().find((x) => x.track?.kind === 'video');
+    if (pc?.connectionState !== 'connected' || m.fanout) continue;
+    encoders.push(pc.getSenders().find((x) => x.track?.kind === 'video'));
+  }
+  if (screen.fanout) encoders.push(screen.fanout.sender);
+  for (const sender of encoders) {
     if (!sender || sender.getParameters().encodings?.[0]?.active === false) continue;
     const report = await sender.getStats().catch(() => null);
     if (state.screen !== screen) return;
@@ -1780,6 +1796,7 @@ async function adaptScreen() {
   screen.adapting = true;
   try {
     await checkPcLoad(screen);
+    if (state.screen === screen) await fanoutSync(); // fanout.js: entra/sai do grupo
     if (state.screen === screen) await adaptCopies(screen);
   } catch (err) {
     console.warn('adaptScreen', err);
@@ -1795,7 +1812,7 @@ async function adaptCopies(screen) {
   const summary = [];
   for (const m of state.members.values()) {
     const pc = m.screenOut?.peerConnection;
-    if (pc?.connectionState !== 'connected') continue;
+    if (pc?.connectionState !== 'connected' || m.fanout) continue; // grupo: fanoutAdapt
     const sender = pc.getSenders().find((x) => x.track?.kind === 'video');
     if (!sender) continue;
     const a = adaptOf(sender);
@@ -1816,6 +1833,15 @@ async function adaptCopies(screen) {
       bandaMbps: +(stats.available / 1e6).toFixed(1), motivo: stats.reason,
     });
     await updateSender(sender, (params) => applyAdaptLevel(params, a));
+    changed = true;
+  }
+  const group = screen.fanout;
+  const groupRows = state.screen === screen ? await fanoutAdapt(screen, now) : [];
+  if (groupRows.length && screen.fanout === group) {
+    const st = screen.fanoutHub?.stats;
+    summary.push(`cópia única d${adaptOf(group.sender).level} ${ladderStep(adaptOf(group.sender).level).label}`
+      + (st ? ` (${Math.round(st.frames / 10)} qps, chaves ${st.keyreqs}, ressinc ${st.resyncs})` : '')
+      + `: ${groupRows.join(', ')}`);
     changed = true;
   }
   if (summary.length && now - (screen.lastAdaptLog ?? 0) > ADAPT_LOG_EVERY_MS) {
@@ -1885,7 +1911,7 @@ function updateShareEstimate() {
 async function beginShare(stream, presetKey, mode, audio = null) {
   stopShare();
   stopHelping(); // quem transmite não sobra upload pra repassar
-  const codecs = await ensureCodecOrder();
+  const codecs = fanoutCodecOrder(await ensureCodecOrder()); // fanout.js
   const preset = SHARE_PRESETS[presetKey] ?? SHARE_PRESETS['1080p30'];
   const track = stream.getVideoTracks()[0];
   track.contentHint = mode;
@@ -1914,6 +1940,7 @@ async function beginShare(stream, presetKey, mode, audio = null) {
 function stopShare() {
   if (!state.screen) return;
   sfuStopShare(state.screen);
+  fanoutStop(state.screen);
   const { stream, audio, adaptTimer, previewTimer } = state.screen;
   clearInterval(adaptTimer);
   clearInterval(previewTimer);
@@ -1968,13 +1995,16 @@ function sendScreenTo(member) {
     sdpTransform: (sdp) => opusStereo(preferVideoCodecs(sdp, codecs)),
   });
   if (!call) return;
+  fanoutAttach(state.screen, call); // fanout.js: antes da negociação
   member.screenOut = call;
   const pc = call.peerConnection;
   watchPath(pc, 'tela enviada', member);
   pc?.addEventListener('connectionstatechange', () => {
-    if (pc.connectionState === 'connected') retuneScreen();
+    if (pc.connectionState === 'connected') retuneScreen().then(fanoutSync);
   });
   call.on('close', () => {
+    // Vale também quando quem fechou já zerou member.screenOut.
+    fanoutForget(member, pc);
     if (member.screenOut !== call) return;
     member.screenOut = null;
     retuneScreen();
