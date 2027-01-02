@@ -312,6 +312,41 @@ ipcMain.handle('sys:cpu', () => {
   return 1 - (now.idle - prev.idle) / (now.total - prev.total);
 });
 
+// Uso da placa de vídeo (0–100, motor 3D e o de codificar vídeo) pelo
+// contador do Windows via WMI, que não muda de nome com o idioma. Só pra
+// diagnóstico de quem transmite: roda um powershell por minuto no máximo.
+// A primeira leitura demora (WMI acordando); ler de novo dá o valor atual.
+let gpuQuery = null;
+ipcMain.handle('sys:gpu', () => {
+  if (process.platform !== 'win32') return null;
+  gpuQuery ??= new Promise((resolve) => {
+    const cmd = "Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine "
+      + "-Filter \"Name LIKE '%engtype_3D' OR Name LIKE '%engtype_VideoEncode'\" "
+      + "| ForEach-Object { $_.Name + ' ' + $_.UtilizationPercentage }";
+    let out = '';
+    const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true });
+    const timer = setTimeout(() => p.kill(), 20_000);
+    p.stdout.on('data', (d) => { out += d; });
+    p.on('error', () => resolve(null));
+    p.on('close', () => {
+      clearTimeout(timer);
+      // Soma por placa (luid) e motor; vale a placa mais ocupada.
+      const sums = {};
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(/luid_(0x[0-9a-f]+_0x[0-9a-f]+).*engtype_(3D|VideoEncode)\s+(\d+)/i);
+        if (!m) continue;
+        const key = m[1] + ' ' + m[2];
+        sums[key] = (sums[key] ?? 0) + Number(m[3]);
+      }
+      const keys = Object.keys(sums);
+      if (!keys.length) return resolve(null);
+      const top = (kind) => Math.min(100, Math.max(0, ...keys.filter((k) => k.endsWith(kind)).map((k) => sums[k])));
+      resolve({ gpu: top(' 3D'), gpuEnc: top(' VideoEncode') });
+    });
+  }).finally(() => { gpuQuery = null; });
+  return gpuQuery;
+});
+
 // Verificação pedida pelo botão das configurações. Achando versão nova, o
 // download segue sozinho (autoDownload) e o aviso chega por 'update:ready'.
 ipcMain.handle('update:check', async () => {

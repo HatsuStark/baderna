@@ -892,6 +892,9 @@ function handleMessage(member, msg) {
     case 'movies':
       handleMoviesMessage(msg);
       break;
+    case 'screen-diag':
+      handleScreenDiag(member, msg); // share-diag.js
+      break;
     case 'screen-redo':
       redoScreenTo(member);
       break;
@@ -1670,6 +1673,7 @@ async function applyCapture(screen) {
 async function checkPcLoad(screen) {
   const load = screen.load;
   const cpu = await window.baderna?.cpuLoad?.().catch(() => null);
+  screen.lastCpu = cpu; // share-diag.js
   if (state.screen !== screen) return;
   const frameMs = 1000 / captureOf(screen).frameRate;
   let copies = 0;
@@ -1798,6 +1802,7 @@ async function adaptScreen() {
     await checkPcLoad(screen);
     if (state.screen === screen) await fanoutSync(); // fanout.js: entra/sai do grupo
     if (state.screen === screen) await adaptCopies(screen);
+    if (state.screen === screen) await shareDiagTick(screen, screen.lastCpu); // share-diag.js
   } catch (err) {
     console.warn('adaptScreen', err);
   } finally {

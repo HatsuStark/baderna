@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('baderna', {
   checkUpdate: () => ipcRenderer.invoke('update:check'),
   appVersion: () => ipcRenderer.invoke('app:version'),
   cpuLoad: () => ipcRenderer.invoke('sys:cpu'),
+  gpuLoad: () => ipcRenderer.invoke('sys:gpu'),
   videoCompat: () => ipcRenderer.invoke('video-compat:get'),
   setVideoCompat: (on) => ipcRenderer.invoke('video-compat:set', !!on),
   sfuAvailable: () => ipcRenderer.invoke('sfu:available'),
